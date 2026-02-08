@@ -8,8 +8,138 @@ from transformers.utils import is_sagemaker_mp_enabled
 from transformers.trainer import *
 from transformers.integrations import is_deepspeed_zero3_enabled
 from typing import Dict, List, Optional, Tuple
+import re
 
 class CPMTrainer(Trainer):
+    def create_optimizer(self):
+        """
+        Setup the optimizer with differential learning rates for vision tower and resampler.
+
+        This method groups model parameters into:
+        1. Vision tower (vpm) parameters - uses vision_lr if provided
+        2. Resampler parameters - uses resampler_lr if provided
+        3. LLM and other parameters - uses global learning_rate
+
+        Within each group, parameters are further split into decay/no_decay based on:
+        - No decay: biases and LayerNorm weights
+        - Decay: all other parameters
+        """
+        if self.optimizer is None:
+            decay_parameters = self.get_decay_parameter_names(self.model)
+
+            # Check if we need differential learning rates
+            vision_lr = getattr(self.args, "vision_lr", None)
+            resampler_lr = getattr(self.args, "resampler_lr", None)
+
+            if vision_lr is None and resampler_lr is None:
+                # No differential learning rates, use default behavior
+                return super().create_optimizer()
+
+            # Group parameters by component
+            vision_params_decay = []
+            vision_params_nodecay = []
+            resampler_params_decay = []
+            resampler_params_nodecay = []
+            llm_params_decay = []
+            llm_params_nodecay = []
+
+            for name, param in self.model.named_parameters():
+                if not param.requires_grad:
+                    continue
+
+                # Determine which component this parameter belongs to
+                is_vision = False
+                is_resampler = False
+
+                # Check for vision tower (vpm) parameters
+                if "vpm" in name:
+                    is_vision = True
+                # Check for resampler parameters
+                elif "resampler" in name:
+                    is_resampler = True
+
+                # Determine if parameter should use weight decay
+                use_decay = name in decay_parameters
+
+                # Add to appropriate group
+                if is_vision and vision_lr is not None:
+                    if use_decay:
+                        vision_params_decay.append(param)
+                    else:
+                        vision_params_nodecay.append(param)
+                elif is_resampler and resampler_lr is not None:
+                    if use_decay:
+                        resampler_params_decay.append(param)
+                    else:
+                        resampler_params_nodecay.append(param)
+                else:
+                    # LLM and other parameters use global learning rate
+                    if use_decay:
+                        llm_params_decay.append(param)
+                    else:
+                        llm_params_nodecay.append(param)
+
+            # Build optimizer parameter groups
+            optimizer_grouped_parameters = []
+
+            # Vision tower groups
+            if vision_lr is not None and (vision_params_decay or vision_params_nodecay):
+                if vision_params_decay:
+                    optimizer_grouped_parameters.append({
+                        "params": vision_params_decay,
+                        "lr": vision_lr,
+                        "weight_decay": self.args.weight_decay,
+                    })
+                if vision_params_nodecay:
+                    optimizer_grouped_parameters.append({
+                        "params": vision_params_nodecay,
+                        "lr": vision_lr,
+                        "weight_decay": 0.0,
+                    })
+
+            # Resampler groups
+            if resampler_lr is not None and (resampler_params_decay or resampler_params_nodecay):
+                if resampler_params_decay:
+                    optimizer_grouped_parameters.append({
+                        "params": resampler_params_decay,
+                        "lr": resampler_lr,
+                        "weight_decay": self.args.weight_decay,
+                    })
+                if resampler_params_nodecay:
+                    optimizer_grouped_parameters.append({
+                        "params": resampler_params_nodecay,
+                        "lr": resampler_lr,
+                        "weight_decay": 0.0,
+                    })
+
+            # LLM and other parameter groups
+            if llm_params_decay:
+                optimizer_grouped_parameters.append({
+                    "params": llm_params_decay,
+                    "lr": self.args.learning_rate,
+                    "weight_decay": self.args.weight_decay,
+                })
+            if llm_params_nodecay:
+                optimizer_grouped_parameters.append({
+                    "params": llm_params_nodecay,
+                    "lr": self.args.learning_rate,
+                    "weight_decay": 0.0,
+                })
+
+            # Create optimizer
+            optimizer_cls, optimizer_kwargs = Trainer.get_optimizer_cls_and_kwargs(self.args)
+
+            # Remove lr from kwargs as we're setting it per parameter group
+            if "lr" in optimizer_kwargs:
+                del optimizer_kwargs["lr"]
+
+            self.optimizer = optimizer_cls(optimizer_grouped_parameters, **optimizer_kwargs)
+
+            if is_sagemaker_mp_enabled():
+                self.optimizer = smp.DistributedOptimizer(self.optimizer)
+
+        return self.optimizer
+
     def compute_loss(self, model, inputs, return_outputs=False):
         if "labels" in inputs:
             labels = inputs.pop("labels")

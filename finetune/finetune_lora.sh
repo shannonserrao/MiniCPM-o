@@ -65,4 +65,6 @@ torchrun $DISTRIBUTED_ARGS finetune.py  \
     --logging_steps 1 \
     --gradient_checkpointing true \
     --deepspeed ds_config_zero2.json \
-    --report_to "tensorboard" # wandb
+    --report_to "tensorboard" \
+    --vision_lr 1e-6 \
+    --resampler_lr 1e-5 # wandb
