@@ -53,6 +53,14 @@ class TrainingArguments(transformers.TrainingArguments):
     llm_type: str = field(default="minicpm")
     use_lora: Optional[bool] = field(default=False)
     max_slice_nums: Optional[int] = field(default=9)
+    vision_lr: Optional[float] = field(
+        default=None,
+        metadata={"help": "Learning rate for the vision tower (vpm). If None, uses the global learning_rate."},
+    )
+    resampler_lr: Optional[float] = field(
+        default=None,
+        metadata={"help": "Learning rate for the resampler module. If None, uses the global learning_rate."},
+    )
 
 
 @dataclass

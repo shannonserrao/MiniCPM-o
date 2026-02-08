@@ -1,4 +1,5 @@
 
+import math
 import torch
 import torch.nn as nn
 import deepspeed
@@ -9,7 +10,99 @@ from transformers.trainer import *
 from transformers.integrations import is_deepspeed_zero3_enabled
 from typing import Dict, List, Optional, Tuple
 
+import logging
+
+logger = logging.getLogger(__name__)
+
+NO_DECAY_PARAMS = ("bias", "LayerNorm.weight")
+
+
 class CPMTrainer(Trainer):
+    def create_optimizer(self):
+        """
+        Override to support component-specific learning rates for the vision
+        tower (vpm) and the resampler, while applying the default learning rate
+        to the remaining parameters (e.g. the LLM).
+        """
+        if self.optimizer is not None:
+            return self.optimizer
+
+        vision_lr = getattr(self.args, "vision_lr", None)
+        resampler_lr = getattr(self.args, "resampler_lr", None)
+
+        # Fall back to the default Trainer implementation when no custom LRs
+        if vision_lr is None and resampler_lr is None:
+            return super().create_optimizer()
+
+        default_lr = self.args.learning_rate
+        weight_decay = self.args.weight_decay
+
+        # Categorise every trainable parameter into one of three components
+        vision_decay, vision_no_decay = [], []
+        resampler_decay, resampler_no_decay = [], []
+        default_decay, default_no_decay = [], []
+
+        for name, param in self.model.named_parameters():
+            if not param.requires_grad:
+                continue
+
+            is_no_decay = any(nd in name for nd in NO_DECAY_PARAMS)
+
+            if "vpm" in name:
+                (vision_no_decay if is_no_decay else vision_decay).append(param)
+            elif "resampler" in name:
+                (resampler_no_decay if is_no_decay else resampler_decay).append(param)
+            else:
+                (default_no_decay if is_no_decay else default_decay).append(param)
+
+        optimizer_grouped_parameters = []
+
+        # --- vision tower groups ---
+        effective_vision_lr = vision_lr if vision_lr is not None else default_lr
+        if vision_decay:
+            optimizer_grouped_parameters.append(
+                {"params": vision_decay, "weight_decay": weight_decay, "lr": effective_vision_lr}
+            )
+        if vision_no_decay:
+            optimizer_grouped_parameters.append(
+                {"params": vision_no_decay, "weight_decay": 0.0, "lr": effective_vision_lr}
+            )
+
+        # --- resampler groups ---
+        effective_resampler_lr = resampler_lr if resampler_lr is not None else default_lr
+        if resampler_decay:
+            optimizer_grouped_parameters.append(
+                {"params": resampler_decay, "weight_decay": weight_decay, "lr": effective_resampler_lr}
+            )
+        if resampler_no_decay:
+            optimizer_grouped_parameters.append(
+                {"params": resampler_no_decay, "weight_decay": 0.0, "lr": effective_resampler_lr}
+            )
+
+        # --- default / LLM groups ---
+        if default_decay:
+            optimizer_grouped_parameters.append(
+                {"params": default_decay, "weight_decay": weight_decay, "lr": default_lr}
+            )
+        if default_no_decay:
+            optimizer_grouped_parameters.append(
+                {"params": default_no_decay, "weight_decay": 0.0, "lr": default_lr}
+            )
+
+        optimizer_cls, optimizer_kwargs = Trainer.get_optimizer_cls_and_kwargs(self.args)
+        # Remove the default `lr` from kwargs – each group already carries its own
+        optimizer_kwargs.pop("lr", None)
+
+        self.optimizer = optimizer_cls(optimizer_grouped_parameters, **optimizer_kwargs)
+
+        logger.info(
+            "Created optimizer with component-specific LRs — "
+            "vision_lr: %s, resampler_lr: %s, default_lr: %s",
+            effective_vision_lr, effective_resampler_lr, default_lr,
+        )
+
+        return self.optimizer
+
     def compute_loss(self, model, inputs, return_outputs=False):
         if "labels" in inputs:
             labels = inputs.pop("labels")
